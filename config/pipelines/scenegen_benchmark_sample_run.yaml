@@ -1,0 +1,69 @@
+# The parent supplies one input panorama, its references and the conditions to run.
+pipeline_version: 1
+name: scenegen_benchmark_sample_run
+runner: example_generator@0.1.0  # The parent passes its selected 3DGS generator here.
+parameters:
+  degradation_stage:
+    runner: image_degradation
+  generation_stage:
+    with: {}
+  scale_calibration_stage:
+    runner: 3dgs_scale_calibration
+    inputs: {references: []}
+    with: {comparison_mode: depth, scene_coordinate_system_overwrite: null}
+  evaluation_stage:
+    runner: 3dgs_render_iqa
+    inputs: {references: []}
+    with:
+      metrics: [psnr, ws_psnr, ssim, lpips, dists]
+      output_images: false
+      max_distance: 0
+      max_references: 0
+
+# A standalone run defaults to the clean panorama and has no extra reference views.
+matrix:
+  condition: [{degradation: none}]
+
+stages:
+  # Apply the current condition to the generator input. Keep the original for scoring.
+  degradation:
+    runner: ${{ parameters.degradation_stage.runner }}
+    inputs:
+      data: ${{ dataset }}
+    with: ${{ matrix.condition }}
+    retention: matrix
+
+  # Generate one scene per condition. Matrix retention frees it after the lane finishes.
+  generation:
+    needs: degradation
+    runner: ${{ runner }}
+    inputs:
+      data: ${{ stages.degradation.outputs }}
+    with: ${{ parameters.generation_stage.with }}
+    retention: matrix
+
+  # Fit the generated scene to the reference depths. The runner must return best_scene_scale.
+  scale_calibration:
+    needs: generation
+    runner: ${{ parameters.scale_calibration_stage.runner }}
+    inputs:
+      data: ${{ dataset }}
+      candidate: ${{ stages.generation.outputs }}
+      references: ${{ parameters.scale_calibration_stage.inputs.references }}
+    with: ${{ parameters.scale_calibration_stage.with }}
+
+  # Render at the fitted scale and score the input view and the held-out reference views.
+  evaluation:
+    needs: [generation, scale_calibration]
+    runner: ${{ parameters.evaluation_stage.runner }}
+    inputs:
+      data: ${{ dataset }}
+      candidate: ${{ stages.generation.outputs }}
+      references: ${{ parameters.evaluation_stage.inputs.references }}
+    with:
+      scene_scale_overwrite: ${{ stages.scale_calibration.outputs.best_scene_scale }}
+      scene_coordinate_system_overwrite: ${{ parameters.scale_calibration_stage.with.scene_coordinate_system_overwrite }}
+      metrics: ${{ parameters.evaluation_stage.with.metrics }}
+      output_images: ${{ parameters.evaluation_stage.with.output_images }}
+      max_distance: ${{ parameters.evaluation_stage.with.max_distance }}
+      max_references: ${{ parameters.evaluation_stage.with.max_references }}

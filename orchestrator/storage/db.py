@@ -8,6 +8,7 @@ from typing import Any
 from uuid import uuid4
 
 from app.config import OrchestratorConfig, RunnerDefinition
+from domain.inputs import ReferenceSample, reference_inputs, sample_identity, select_contract_data
 from domain.datasets import SampleRecord, discover_samples
 from execution.runner_client import get_status
 from domain.scheduling import evaluate_window_state
@@ -38,28 +39,6 @@ def _runner_input_datatypes(
     datatype_requirement: str,
 ) -> list[str]:
     return runner.inputs[role][sample_requirement][datatype_requirement]
-
-
-def _select_contract_data(
-    data: dict[str, Any],
-    *,
-    required_datatypes: list[str],
-    optional_datatypes: list[str],
-    field_name: str,
-) -> dict[str, Any]:
-    missing = [
-        data_type for data_type in required_datatypes if data_type not in data
-    ]
-    if missing:
-        raise ValueError(
-            f"{field_name} is missing required data types: {', '.join(missing)}"
-        )
-    declared = list(dict.fromkeys(required_datatypes + optional_datatypes))
-    return {
-        data_type: data[data_type]
-        for data_type in declared
-        if data_type in data
-    }
 
 
 SCHEMA_SQL = """
@@ -1408,14 +1387,6 @@ def _target_sample_rows(
     return is_output, dataset_name or "", rows
 
 
-def _sample_identity(row: dict[str, Any]) -> tuple[str, str, str]:
-    return (
-        str(row["dataset_name"]),
-        str(row["dataset_version"]),
-        str(row["external_key"]),
-    )
-
-
 def _primary_role_data(
     row: dict[str, Any],
     *,
@@ -1437,9 +1408,8 @@ def _primary_role_data(
 def _reference_candidates(
     config: OrchestratorConfig,
     targets: list[str],
-) -> list[dict[str, Any]]:
-    candidates: list[dict[str, Any]] = []
-    seen: set[tuple[str, ...]] = set()
+) -> list[ReferenceSample]:
+    candidates: list[ReferenceSample] = []
     for target in targets:
         from_output, _, rows = _target_sample_rows(
             config,
@@ -1455,26 +1425,7 @@ def _reference_candidates(
             for sample_key, raw_data in role_samples.items():
                 if not isinstance(raw_data, dict):
                     continue
-                identity = (
-                    "output" if from_output else "data",
-                    str(row["dataset_name"]),
-                    str(row["dataset_version"]),
-                    str(row["external_key"]),
-                    str(sample_key),
-                )
-                if identity in seen:
-                    continue
-                seen.add(identity)
-                candidates.append(
-                    {
-                        "identity": identity,
-                        "dataset_name": str(row["dataset_name"]),
-                        "dataset_version": str(row["dataset_version"]),
-                        "external_key": str(row["external_key"]),
-                        "sample_key": str(sample_key),
-                        "data": dict(raw_data),
-                    }
-                )
+                candidates.append(ReferenceSample(sample_identity(row), str(sample_key), raw_data))
     return candidates
 
 
@@ -1817,7 +1768,7 @@ def insert_jobs(
     )
     data_rows_by_identity: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for row in data_rows:
-        data_rows_by_identity.setdefault(_sample_identity(row), []).append(row)
+        data_rows_by_identity.setdefault(sample_identity(row), []).append(row)
 
     now = utc_now_timestamp()
     jobs: list[dict[str, Any]] = []
@@ -1832,7 +1783,7 @@ def insert_jobs(
                         data_row = explicit_data_override
                     else:
                         matching_data_rows = data_rows_by_identity.get(
-                            _sample_identity(sample_row), []
+                            sample_identity(sample_row), []
                         )
                         if not matching_data_rows:
                             raise ValueError(
@@ -1874,7 +1825,7 @@ def insert_jobs(
                     if dataset_target
                     else sample_inputs
                 )
-                selected_data = _select_contract_data(
+                selected_data = select_contract_data(
                     data_source,
                     required_datatypes=data_required,
                     optional_datatypes=data_optional,
@@ -1883,7 +1834,7 @@ def insert_jobs(
 
                 selected_candidates: dict[str, dict[str, Any]] = {}
                 if candidate_required or candidate_optional:
-                    selected_candidates[sample_key] = _select_contract_data(
+                    selected_candidates[sample_key] = select_contract_data(
                         _primary_role_data(
                             sample_row,
                             from_output=candidate_from_output,
@@ -1907,39 +1858,20 @@ def insert_jobs(
                             raise ValueError(
                                 f"candidate sample {output_sample_key!r} must be a mapping"
                             )
-                        selected_candidates[output_sample_key] = _select_contract_data(
+                        selected_candidates[output_sample_key] = select_contract_data(
                             dict(raw_output_data),
                             required_datatypes=candidate_extra_required,
                             optional_datatypes=candidate_extra_optional,
                             field_name=f"optional candidate sample {output_sample_key!r}",
                         )
 
-                selected_references: dict[str, dict[str, Any]] = {}
-                primary_identity = _sample_identity(data_row)
-                for candidate in reference_candidates:
-                    candidate_identity = (
-                        candidate["dataset_name"],
-                        candidate["dataset_version"],
-                        candidate["external_key"],
-                    )
-                    if candidate_identity == primary_identity:
-                        continue
-                    reference_key = str(candidate["sample_key"]).strip()
-                    if not reference_key:
-                        raise ValueError(
-                            f"reference sample {candidate['external_key']!r} has no sample key"
-                        )
-                    if reference_key in selected_references:
-                        raise ValueError(
-                            f"reference selections contain duplicate sample key {reference_key!r}; "
-                            "select a narrower target"
-                        )
-                    selected_references[reference_key] = _select_contract_data(
-                        dict(candidate["data"]),
-                        required_datatypes=reference_required,
-                        optional_datatypes=reference_optional,
-                        field_name=f"reference sample {candidate['external_key']!r}",
-                    )
+                selected_references = reference_inputs(
+                    reference_candidates,
+                    primary_identity=sample_identity(data_row),
+                    primary_key=sample_key,
+                    required=reference_required,
+                    optional=reference_optional,
+                )
                 inputs: dict[str, dict[str, dict[str, Any]]] = {}
                 if selected_data and sample_key:
                     inputs["data"] = {sample_key: selected_data}

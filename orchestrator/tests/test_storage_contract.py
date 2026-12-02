@@ -604,6 +604,47 @@ class StorageContractTests(unittest.TestCase):
         )
         self.assertEqual(kwargs["source_job_id"], "job-generator")
 
+    def test_job_add_preserves_distinct_reference_samples(self) -> None:
+        config = load_config(str(self.config_path))
+        runner = config.runners["test_runner@0.1.0"]
+        runner.inputs["references"]["optional_sample"]["required_datatype"] = ["image"]
+        primary = {
+            "dataset_name": "catalog", "dataset_version": "1", "external_key": "root/input",
+            "sample_id": "input", "subset_key": "root", "metadata_json": {},
+            "inputs_json": {"image": "/input.png", "scene": "/input.bin"},
+        }
+
+        def row(path: str, sample_id: str) -> dict:
+            return {**primary, "external_key": path, "sample_id": sample_id,
+                    "inputs_json": {"image": f"/{path}.png"}}
+
+        first = row("left/item", "item")
+        second = row("right/item", "item")
+        # A literal sample ID can itself look like a qualified reference key.
+        literal = row("literal", "catalog@1/left/item")
+        sources = [primary, first, second, literal, first]
+        connection = Mock()
+        connection.cursor.return_value = nullcontext(Mock())
+        with (
+            patch.object(db_storage, "sync_runner_state"),
+            patch.object(db_storage, "_target_sample_rows", side_effect=[
+                (False, "catalog", [primary]), (False, "catalog", [primary]),
+                (False, "catalog", sources),
+            ]),
+            patch.object(db_storage, "connect_database", return_value=nullcontext(connection)),
+            patch.object(db_storage, "insert_resolved_job_row") as insert_job,
+        ):
+            db_storage.insert_jobs(
+                config, dataset="catalog/root/input", candidate="catalog/root/input",
+                references=["catalog"], runner=runner, job_type="evaluation", parameters={},
+                timeout_seconds=60, source_job_id=None, allow_start_outside_window=False, rerun=True,
+            )
+        self.assertEqual(insert_job.call_args.kwargs["inputs"]["references"], {
+            "catalog@1/left/item#2": first["inputs_json"],
+            "catalog@1/right/item": second["inputs_json"],
+            "catalog@1/left/item": literal["inputs_json"],
+        })
+
     def test_job_add_reuses_active_job_unless_rerun(self) -> None:
         config = load_config(str(self.config_path))
         runner = config.runners["test_runner@0.1.0"]

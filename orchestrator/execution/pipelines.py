@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from app.config import OrchestratorConfig, RunnerDefinition
+from domain.inputs import ReferenceSample, reference_inputs, sample_identity, select_contract_data
 from domain.pipelines import (
     STAGE_OUTPUT_REFERENCE_RE,
     STAGE_OUTPUT_VALUE_REFERENCE_RE,
@@ -82,14 +83,6 @@ def _identity(row: dict[str, Any]) -> dict[str, Any]:
         "sample_id": str(row.get("sample_id") or row["external_key"]),
         "metadata_json": dict(row.get("metadata_json") or {}),
     }
-
-
-def _identity_key(identity: dict[str, Any]) -> tuple[str, str, str]:
-    return (
-        str(identity["dataset_name"]),
-        str(identity["dataset_version"]),
-        str(identity["external_key"]),
-    )
 
 
 def _pipeline_run_timestamp(run: dict[str, Any]) -> str:
@@ -399,20 +392,6 @@ def _contract_types(
     )
 
 
-def _select_data(
-    data: dict[str, Any],
-    *,
-    required: list[str],
-    optional: list[str],
-    description: str,
-) -> dict[str, Any]:
-    missing = [data_type for data_type in required if data_type not in data]
-    if missing:
-        raise ValueError(f"{description} is missing data types: {', '.join(missing)}")
-    declared = list(dict.fromkeys(required + optional))
-    return {key: data[key] for key in declared if key in data}
-
-
 def _matching_source(
     sources: list[SourceItem],
     identity: dict[str, Any],
@@ -422,7 +401,7 @@ def _matching_source(
     matches = [
         source
         for source in sources
-        if _identity_key(source.identity) == _identity_key(identity)
+        if sample_identity(source.identity) == sample_identity(identity)
     ]
     if not matches:
         sample_id = str(identity.get("sample_id") or "")
@@ -478,26 +457,26 @@ def _runner_inputs(
         sample_requirement = "optional_sample" if role == "references" else "required_sample"
         required, optional = _contract_types(runner, role, sample_requirement)
         if role == "references":
-            selected: dict[str, Any] = {}
-            for source in sources:
-                if _identity_key(source.identity) == _identity_key(identity):
-                    continue
-                sample_id = str(source.identity["sample_id"])
-                selected[sample_id] = _select_data(
-                    source.data,
-                    required=required,
-                    optional=optional,
-                    description=f"reference {source.identity['external_key']!r}",
-                )
+            references = (
+                ReferenceSample(sample_identity(source.identity), source.identity["sample_id"], source.data)
+                for source in sources
+            )
+            selected = reference_inputs(
+                references,
+                primary_identity=sample_identity(identity),
+                primary_key=identity["sample_id"],
+                required=required,
+                optional=optional,
+            )
             if selected:
                 inputs[role] = selected
             continue
         source = _matching_source(sources, identity, role=role)
-        selected_data = _select_data(
+        selected_data = select_contract_data(
             source.data,
-            required=required,
-            optional=optional,
-            description=f"{role} {identity['external_key']!r}",
+            required_datatypes=required,
+            optional_datatypes=optional,
+            field_name=f"{role} {identity['external_key']!r}",
         )
         if selected_data:
             inputs[role] = {str(identity["sample_id"]): selected_data}

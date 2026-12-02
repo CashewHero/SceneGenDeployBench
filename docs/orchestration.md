@@ -60,6 +60,12 @@ Reserved keys:
 
 See [Database](database.md#dataset-manifest-data) for data-type details such as `camera_pose` and `camera_trajectory`.
 
+## Reference sample IDs
+
+Direct jobs and pipeline stages use the same keys in `inputs.references`. A unique sample keeps its short ID. If that ID also names the primary input or another reference, the orchestrator uses `dataset@version/external_key` for the affected references. If that key is already taken, it appends a numeric suffix such as `#2`. Runners can use these keys to label per-reference metrics.
+
+Overlapping selections include each reference once. If two selections supply different values for the same reference and runner input type, job creation reports the conflict.
+
 ## Batch Lifecycle
 
 1. Select eligible pending jobs.

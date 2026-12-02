@@ -1,0 +1,370 @@
+# Start here. The parent selects reference views once per input panorama.
+pipeline_version: 1
+name: scenegen_benchmark_head
+dataset: dataset-pano  # Use the dataset root. List individual inputs under matrix.sample.
+runner: example_generator@0.1.0  # Replace with a registered 3DGS generator or pass --runner.
+
+# Register the degradation, scale calibration and evaluation runners in your catalog.
+parameters:
+  degradation_stage:
+    runner: image_degradation
+  generation_stage:
+    with: {}  # Pass model-specific parameters to the generator here.
+  scale_calibration_stage:
+    runner: 3dgs_scale_calibration
+    with:
+      comparison_mode: depth
+      initial_scene_scale_overwrite: null
+      scene_coordinate_system_overwrite: null
+      scale_range_factor: 1.5
+      target_accuracy: 0.001
+      search_points_per_round: 11
+      max_search_rounds: 10
+      min_ground_truth_depth: 0.1
+      max_ground_truth_depth: 50.0
+      depth_min_render_alpha: 0.1
+      view_distance_weight_half_life: 2.5
+      save_renders: {scales: none, copy_ground_truth: false}
+  evaluation_stage:
+    runner: 3dgs_render_iqa
+    with:
+      metrics: [psnr, ws_psnr, ssim, lpips, dists]
+      output_images: false  # Enable to keep rendered images for figures.
+  experiment:
+    hardware_label: null  # Set the GPU or machine name to include it in cases.csv.
+    references:
+      # Start at 0 m and increase. Pick the view nearest each range midpoint and skip empty ranges.
+      scale_calibration_edges_m: [0, 0.2, 0.5, 1.0, 1.5, 2.0, 3.0]
+      evaluation_edges_m: [
+        0.00, 0.02, 0.05, 0.07, 0.10, 0.12, 0.15, 0.18, 0.21, 0.24,
+        0.27, 0.30, 0.34, 0.38, 0.41, 0.45, 0.50, 0.54, 0.59, 0.64,
+        0.69, 0.74, 0.80, 0.86, 0.93, 1.00, 1.07, 1.15, 1.24, 1.33,
+        1.43, 1.53, 1.65, 1.77, 1.91, 2.06, 2.22, 2.40, 2.60, 2.83,
+        3.08, 3.36, 3.68, 4.06, 4.49, 5.00, 5.61, 6.35, 7.27, 8.45,
+        10.00
+      ]
+    # Each condition generates a scene per input. Use just "none" for a small first run.
+    conditions:
+      - {degradation: none}          # Original panorama, once per input
+      - {degradation: gaussian_noise, std: 0.02, seed: 0}
+      - {degradation: gaussian_noise, std: 0.06, seed: 0}
+      - {degradation: exposure, stops: -1}
+      - {degradation: exposure, stops: -3}
+      - {degradation: gaussian_blur, sigma_px: 1}
+      - {degradation: gaussian_blur, sigma_px: 3}
+
+# Use panorama keys relative to the dataset root. Each needs RGB, depth and a pose in meters.
+matrix:
+  sample:
+    - AbandonedFactory2/easy/P000/lcam_pano_conversion/frame_000918
+    - AbandonedFactory2/easy/P001/lcam_pano_conversion/frame_000179
+
+stages:
+  # Pool trajectories in the same coordinate frame. Reserve depth views before choosing evaluation views.
+  select_references:
+    image: ruby:3.4-alpine
+    access: [datasets]
+    run:
+      - ruby
+      - -e
+      - |
+        require "json"
+        require "yaml"
+        require "pathname"
+
+        # A TartanAir subset key is a logical path; its manifest may live elsewhere.
+        def read_node(entry, directory)
+          node = entry.is_a?(String) ? {"manifest" => entry} : entry
+          return node, directory unless node.key?("manifest")
+          path = directory.join(node.fetch("manifest"))
+          [YAML.safe_load_file(path).merge(node.reject { |key| key == "manifest" }), path.dirname]
+        end
+
+        def frames_in(node, directory, target, inherited, frames)
+          metadata = inherited.merge(node.fetch("metadata", {}))
+          if metadata["projection"] == "equirectangular"
+            node.fetch("samples", {}).each do |id, sample|
+              pose = sample["camera_pose"]
+              pose = YAML.safe_load_file(directory.join(pose)) if pose.is_a?(String)
+              position = pose && pose["position"]
+              next unless position.is_a?(Array) && position.size == 3 && position.all? { |x| x.is_a?(Numeric) && x.finite? }
+              frames["#{target}/#{id}"] = {
+                position: position, image: sample["image"], depth: sample["depth"],
+                frame: metadata.values_at("scene", "pose_coordinate_system", "pose_units", "pose_convention", "coordinate_frame")
+              }
+            end
+          end
+          node.fetch("subsets", {}).each do |name, entry|
+            child, dir = read_node(entry, directory)
+            frames_in(child, dir, "#{target}/#{name}", metadata, frames)
+          end
+        end
+
+        def select_ranges(edges, candidates, role, reserved)
+          unless edges.is_a?(Array) && edges.size >= 2 && edges.first == 0 &&
+                 edges.all? { |v| v.is_a?(Numeric) && v.finite? } && edges.each_cons(2).all? { |lo, hi| lo < hi }
+            raise "Distance edges must start at zero and increase strictly in meters"
+          end
+          best = Array.new(edges.size - 1)
+          candidates.each do |target, frame, distance|
+            next unless frame[role] && !reserved.include?(target) && distance.positive?
+            upper = edges.bsearch_index { |edge| edge >= distance }
+            next unless upper
+            index = upper - 1
+            midpoint = (edges[index] + edges[upper]) / 2.0
+            rank = [(distance - midpoint).abs, target]
+            best[index] = rank if best[index].nil? || (rank <=> best[index]).negative?
+          end
+          {targets: best.compact.map(&:last), max_references: best.size, max_distance: edges.last}
+        end
+
+        context = JSON.parse(File.read("pipeline.json"))
+        dataset = context.fetch("pipeline").fetch("dataset")
+        sample = context.fetch("stage").fetch("matrix").fetch("sample")
+        raise "Expected a dataset root" unless dataset.match?(/\A[\w.-]+\z/) && ![".", ".."].include?(dataset)
+        parts = sample.split("/")
+        raise "Expected an environment-relative panorama target" if parts.size < 2 || parts.any? { |p| ["", ".", ".."].include?(p) }
+        directory = Pathname.new("/data/datasets").join(dataset)
+        root = YAML.safe_load_file(directory.join("manifest.yaml"))
+        scene = parts.first
+        node, dir = read_node(root.fetch("subsets").fetch(scene), directory)
+        frames = {}
+        frames_in(node, dir, "#{dataset}/#{scene}", root.fetch("metadata", {}), frames)
+        target = "#{dataset}/#{sample}"
+        input = frames.fetch(target)
+        raise "Input needs RGB, depth and camera-to-world poses in meters" unless input[:image] && input[:depth] &&
+          input[:frame][2..3] == ["meters", "camera_to_world"]
+        candidates = frames.filter_map do |path, frame|
+          next unless frame[:frame] == input[:frame] && path != target
+          distance = Math.sqrt(frame[:position].zip(input[:position]).sum { |a, b| (a - b)**2 })
+          [path, frame, distance]
+        end
+        ranges = context.fetch("pipeline").fetch("parameters").fetch("experiment").fetch("references")
+        scale = select_ranges(ranges.fetch("scale_calibration_edges_m"), candidates, :depth, [])
+        evaluation = select_ranges(ranges.fetch("evaluation_edges_m"), candidates, :image, scale[:targets])
+        File.write(ENV.fetch("DEPLOYBENCH_RESULT"), JSON.generate(input_target: target, scale_calibration: scale, evaluation: evaluation))
+
+  # Start one child per input. Its conditions share the same reference views.
+  run_conditions:
+    needs: select_references
+    pipeline: scenegen_benchmark_sample_run
+    timeout-minutes: 10080
+    dataset: ${{ stages.select_references.outputs.input_target }}
+    runner: ${{ runner }}
+    matrix:
+      condition: ${{ parameters.experiment.conditions }}
+    with:
+      degradation_stage: ${{ parameters.degradation_stage }}
+      generation_stage: ${{ parameters.generation_stage }}
+      scale_calibration_stage:
+        runner: ${{ parameters.scale_calibration_stage.runner }}
+        inputs:
+          references: ${{ stages.select_references.outputs.scale_calibration.targets }}
+        with:
+          comparison_mode: ${{ parameters.scale_calibration_stage.with.comparison_mode }}
+          initial_scene_scale_overwrite: ${{ parameters.scale_calibration_stage.with.initial_scene_scale_overwrite }}
+          scene_coordinate_system_overwrite: ${{ parameters.scale_calibration_stage.with.scene_coordinate_system_overwrite }}
+          scale_range_factor: ${{ parameters.scale_calibration_stage.with.scale_range_factor }}
+          target_accuracy: ${{ parameters.scale_calibration_stage.with.target_accuracy }}
+          search_points_per_round: ${{ parameters.scale_calibration_stage.with.search_points_per_round }}
+          max_search_rounds: ${{ parameters.scale_calibration_stage.with.max_search_rounds }}
+          min_ground_truth_depth: ${{ parameters.scale_calibration_stage.with.min_ground_truth_depth }}
+          max_ground_truth_depth: ${{ parameters.scale_calibration_stage.with.max_ground_truth_depth }}
+          depth_min_render_alpha: ${{ parameters.scale_calibration_stage.with.depth_min_render_alpha }}
+          view_distance_weight_half_life: ${{ parameters.scale_calibration_stage.with.view_distance_weight_half_life }}
+          save_renders: ${{ parameters.scale_calibration_stage.with.save_renders }}
+          max_distance: ${{ stages.select_references.outputs.scale_calibration.max_distance }}
+          max_references: ${{ stages.select_references.outputs.scale_calibration.max_references }}
+      evaluation_stage:
+        runner: ${{ parameters.evaluation_stage.runner }}
+        inputs:
+          references: ${{ stages.select_references.outputs.evaluation.targets }}
+        with:
+          metrics: ${{ parameters.evaluation_stage.with.metrics }}
+          output_images: ${{ parameters.evaluation_stage.with.output_images }}
+          max_distance: ${{ stages.select_references.outputs.evaluation.max_distance }}
+          max_references: ${{ stages.select_references.outputs.evaluation.max_references }}
+
+  # Export once, including failed cases. Join cases.csv, views.csv and stage_metrics.csv on scene_id.
+  # run.json records the experiment settings and selected references.
+  export_results:
+    scope: pipeline
+    needs: [select_references, run_conditions]
+    if: always()
+    retention: keep
+    image: ghcr.io/cashewhero/scenegendeploybench-orchestrator:0.1.0
+    access: [database]
+    run:
+      - python
+      - -c
+      - |
+        import csv
+        import json
+        import os
+        from collections import Counter
+        from pathlib import Path
+        from tempfile import TemporaryFile
+
+        import psycopg
+        from psycopg.rows import dict_row
+
+        context = json.loads(Path("pipeline.json").read_text())
+        run = context["pipeline"]
+        parameters = run["parameters"]
+        experiment = parameters["experiment"]
+        metric_names = dict.fromkeys(n.replace("ws-psnr", "ws_psnr") for n in parameters["evaluation_stage"]["with"]["metrics"])
+        selected = {r["lane_index"]: r for r in context["needs"]["select_references"]}
+        children = sorted(context["needs"]["run_conditions"], key=lambda r: r["lane_index"])
+        if set(selected) != {c["lane_index"] for c in children}:
+            raise ValueError("Missing child execution for a selected sample lane")
+        keys = ["scene_id", "parent_run_id", "sample_lane", "condition_lane", "model", "input_target",
+                "degradation", "noise_std", "exposure_stops", "blur_sigma_px", "seed", "condition_json"]
+        stages = ["degradation", "generation", "scale_calibration", "evaluation"]
+        case_fields = keys + ["child_run_id", "dataset_version", "hardware_label", "generation_parameters",
+                              "child_status", "case_status", "failure", "best_scene_scale", "scale_converged",
+                              "generation_wall_time_ms", "generation_peak_gpu_memory_bytes",
+                              "generation_peak_ram_bytes", "generation_cpu_time_ms", "generation_gpu_capacity_bytes",
+                              "generation_disk_read_bytes", "generation_disk_write_bytes", "generation_reused",
+                              "generator_scene_scale", "scene_coordinate_system", "evaluation_scene_scale",
+                              "scale_achieved_accuracy", "scale_target_accuracy", "scale_search_rounds",
+                              "scale_objective_score", "scale_evaluations", "scale_valid_reference_count", "selected_scale_refs",
+                              "selected_eval_refs", "scored_views"]
+        for stage in stages:
+            case_fields.extend([stage + "_runner", stage + "_job_id", stage + "_status"])
+        metric_fields = ["scene_id", "stage", "namespace", "name", "value", "unit", "type", "source", "metadata_json"]
+
+        def is_view_score(metric):
+            meta = metric.get("metadata") or {}
+            return metric["namespace"] == "image_quality" and "sample" in meta and "role" in meta
+
+        def metrics(job, namespace):
+            return {m["name"]: m["value"] for m in job.get("metrics") or [] if m["namespace"] == namespace}
+
+        def child_jobs(db, child_id):
+            # Link through stage executions so reused jobs are attributed to the current lane.
+            rows = db.execute("""
+                SELECT s.lane_index, s.stage_id, s.job_id, j.runner_selector, j.dataset_version,
+                       COALESCE(j.status, s.status) AS status,
+                       COALESCE(j.failure_message, s.failure_message) AS failure,
+                       j.pipeline_stage_execution_id IS DISTINCT FROM s.pipeline_stage_execution_id AS reused,
+                       j.result_json->'metrics' AS metrics, j.result_json->'output_metadata' AS output_metadata,
+                       j.config_json AS job_parameters
+                FROM pipeline_stage_executions s LEFT JOIN jobs j ON j.job_id = s.job_id
+                WHERE s.pipeline_run_id = %s AND s.stage_id = ANY(%s)
+            """, (child_id, stages))
+            return {(r["lane_index"], r["stage_id"]): r for r in rows}
+
+        def scored_views(job, input_target, targets):
+            # Older runners use bare frame IDs. Newer requests may qualify them with dataset@version.
+            counts = Counter(t.rsplit("/", 1)[-1] for t in targets)
+            lookup = {t.rsplit("/", 1)[-1]: t for t in targets if counts[t.rsplit("/", 1)[-1]] == 1}
+            for target in targets:
+                dataset, path = target.split("/", 1)
+                lookup[f"{dataset}@{job.get('dataset_version')}/{path}"] = target
+            views = {}
+            for metric in job.get("metrics") or []:
+                if not is_view_score(metric):
+                    continue
+                meta = metric["metadata"]
+                if meta["distance_unit"] != "meters":
+                    raise ValueError(f"Expected camera distance in meters: {meta}")
+                role = meta["role"]
+                target = input_target if role == "data" else lookup[meta["sample"]]
+                view = views.setdefault((role, target), {"view_role": role, "view_target": target,
+                                                        "distance_m": meta["distance"]})
+                name = metric["name"]
+                if name in view:
+                    raise ValueError(f"Duplicate score {name} for {target}")
+                metric_names.setdefault(name)
+                view[name] = metric["value"]
+            return sorted(views.values(), key=lambda v: (v["distance_m"], v["view_target"]))
+
+        with (psycopg.connect(row_factory=dict_row) as db,
+              open("cases.csv", "w", newline="") as cases,
+              open("stage_metrics.csv", "w", newline="") as stage_metrics,
+              TemporaryFile(mode="w+") as view_rows):
+            db.read_only = True
+            case_csv = csv.DictWriter(cases, case_fields)
+            metric_csv = csv.DictWriter(stage_metrics, metric_fields)
+            case_csv.writeheader()
+            metric_csv.writeheader()
+            for child in children:
+                sample_lane = child["lane_index"]
+                selector = selected[sample_lane]
+                selection = selector["result"]
+                child_id = child["result"].get("child_pipeline_run_id")
+                jobs = child_jobs(db, child_id) if child_id else {}
+                sample = run["dataset"] + "/" + child["matrix"]["sample"]
+                for lane, condition in enumerate(experiment["conditions"]):
+                    scene_id = f"{run['run_id']}/{sample_lane}/{lane}"
+                    key = dict(scene_id=scene_id, parent_run_id=run["run_id"], sample_lane=sample_lane, condition_lane=lane,
+                               model=run["runner"], input_target=sample, degradation=condition["degradation"],
+                               noise_std=condition.get("std"), exposure_stops=condition.get("stops"),
+                               blur_sigma_px=condition.get("sigma_px"), seed=condition.get("seed"),
+                               condition_json=json.dumps(condition, sort_keys=True))
+                    case = dict(key, child_run_id=child_id, child_status=child["status"], hardware_label=experiment.get("hardware_label"))
+                    failures = []
+                    if selector["status"] != "completed":
+                        failures.append("select_references: " + selector["status"])
+                    for stage in stages:
+                        job = jobs.get((lane, stage), {})
+                        case[stage + "_runner"] = job.get("runner_selector")
+                        case[stage + "_job_id"] = job.get("job_id")
+                        case[stage + "_status"] = job.get("status", "not_run")
+                        for m in job.get("metrics") or []:
+                            if stage == "evaluation" and is_view_score(m):
+                                continue
+                            metric_csv.writerow(dict(scene_id=scene_id, stage=stage, namespace=m["namespace"],
+                                                     name=m["name"], value=m["value"], unit=m.get("unit"),
+                                                     type=m.get("type"), source=m.get("source"),
+                                                     metadata_json=json.dumps(m.get("metadata", {}), sort_keys=True)))
+                        if job.get("failure"):
+                            failures.append(f"{stage}: {job['failure']}")
+                    gen = jobs.get((lane, "generation"), {})
+                    calibration = jobs.get((lane, "scale_calibration"), {})
+                    scale = metrics(calibration, "scale_calibration")
+                    generated_metadata = gen.get("output_metadata") or {}
+                    evaluation = jobs.get((lane, "evaluation"), {})
+                    resources = metrics(gen, "resources")
+                    refs = selection.get("evaluation", {}).get("targets")
+                    scores = scored_views(evaluation, sample, refs or [])
+                    status = next((case[s + "_status"] for s in stages if case[s + "_status"] != "completed"), "completed")
+                    case.update(case_status=status, failure=" | ".join(failures), dataset_version=gen.get("dataset_version"),
+                                generation_parameters=json.dumps(gen["job_parameters"], sort_keys=True) if gen.get("job_id") else None,
+                                best_scene_scale=scale.get("best_scene_scale"), scale_converged=scale.get("converged"),
+                                generation_wall_time_ms=metrics(gen, "performance").get("wall_time_ms"),
+                                generation_peak_gpu_memory_bytes=resources.get("gpu_peak_memory_bytes"),
+                                generation_peak_ram_bytes=resources.get("peak_memory_bytes"),
+                                generation_cpu_time_ms=resources.get("cpu_time_ms"),
+                                generation_gpu_capacity_bytes=metrics(gen, "gpu").get("device_memory_total_bytes"),
+                                generation_disk_read_bytes=resources.get("disk_read_bytes"),
+                                generation_disk_write_bytes=resources.get("disk_write_bytes"),
+                                generator_scene_scale=generated_metadata.get("scene_scale"),
+                                scene_coordinate_system=generated_metadata.get("scene_coordinate_system"),
+                                evaluation_scene_scale=(evaluation.get("job_parameters") or {}).get("scene_scale_overwrite"),
+                                scale_achieved_accuracy=scale.get("achieved_accuracy"),
+                                scale_target_accuracy=(calibration.get("job_parameters") or {}).get("target_accuracy"),
+                                scale_search_rounds=scale.get("search_rounds"), scale_objective_score=scale.get("objective_score"),
+                                scale_evaluations=scale.get("scale_evaluations"), scale_valid_reference_count=scale.get("valid_reference_count"),
+                                generation_reused=gen.get("reused") if gen.get("job_id") else None,
+                                selected_scale_refs=len(selection["scale_calibration"]["targets"]) if "scale_calibration" in selection else None,
+                                selected_eval_refs=len(refs) if refs is not None else None, scored_views=len(scores))
+                    case_csv.writerow(case)
+                    for view in scores:
+                        view_rows.write(json.dumps(dict(scene_id=scene_id, **view)) + "\n")
+
+            # Discover any additional runner scores before writing the CSV header.
+            view_rows.seek(0)
+            with open("views.csv", "w", newline="") as views:
+                view_csv = csv.DictWriter(views, ["scene_id", "view_role", "view_target", "distance_m", *metric_names])
+                view_csv.writeheader()
+                view_csv.writerows(json.loads(line) for line in view_rows)
+
+        Path("run.json").write_text(json.dumps({"parent_run_id": run["run_id"], "dataset": run["dataset"],
+            "runner": run["runner"], "parameters": parameters,
+            "samples": [{"sample_lane": c["lane_index"], "sample": c["matrix"]["sample"],
+                         "selection": selected[c["lane_index"]]["result"]} for c in children]}, indent=2))
+        Path(os.environ["DEPLOYBENCH_RESULT"]).write_text(json.dumps({
+            "output_files": {"benchmark": {"cases_csv": "cases.csv", "views_csv": "views.csv",
+                                           "stage_metrics_csv": "stage_metrics.csv", "run_json": "run.json"}}
+        }))

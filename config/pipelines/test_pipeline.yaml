@@ -1,14 +1,17 @@
+# Small example using the runners in config/runners/test_runner.yaml.
 pipeline_version: 1
 name: test_pipeline
 dataset: example_set1/city
 runner: test_runner
 
 stages:
+  # The test runner copies each input image.
   copy:
     runner: ${{ runner }}
     inputs:
       data: ${{ dataset }}
 
+  # Pass each copy to the evaluator alongside its original input.
   evaluate:
     needs: copy
     runner: test_evaluator
@@ -16,6 +19,7 @@ stages:
       data: ${{ dataset }}
       candidate: ${{ stages.copy.outputs }}
 
+  # Run once after evaluation and print the scores for every sample.
   print_results:
     needs: evaluate
     scope: pipeline

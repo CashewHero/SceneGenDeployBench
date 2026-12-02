@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from cli.commands import _validate_nested_stage, parse_key_value_settings
+from domain.inputs import ReferenceSample, reference_inputs
 from domain.pipelines import (
     load_pipeline,
     merge_pipeline_inputs,
@@ -15,11 +16,13 @@ from domain.pipelines import (
 )
 from main import build_parser
 from execution.pipelines import (
+    SourceItem,
     _child_pipeline_config,
     _dependency_rows,
     _effective_retention,
     _materialize_pipeline_stage,
     _resolve_runtime_value,
+    _runner_inputs,
     _runner_stage_timeout_seconds,
     _script_context,
     _script_execution_directory,
@@ -30,6 +33,56 @@ from execution.pipelines import (
 
 
 class PipelineContractTests(unittest.TestCase):
+    def test_distinct_references_with_same_sample_id(self) -> None:
+        def sample(key: str, *, dataset: str = "catalog", version: str = "1") -> SourceItem:
+            return SourceItem(
+                identity={"dataset_name": dataset, "dataset_version": version,
+                          "external_key": key, "sample_id": key.rsplit("/", 1)[-1]},
+                data={"image": f"/{dataset}/{version}/{key}.png"},
+            )
+
+        primary = sample("group/input")
+        first = sample("group/item")
+        second = sample("other/item")
+        unique = sample("group/unique")
+        same_id_as_input = sample("other/input")
+        other_dataset = sample("group/item", dataset="archive")
+        other_version = sample("group/item", version="2")
+        sources = [primary, first, first, second, unique, same_id_as_input, other_dataset, other_version]
+        expected = {
+            "catalog@1/group/item": first.data,
+            "catalog@1/other/item": second.data,
+            "unique": unique.data,
+            "catalog@1/other/input": same_id_as_input.data,
+            "archive@1/group/item": other_dataset.data,
+            "catalog@2/group/item": other_version.data,
+        }
+        contract = {"required_datatype": [], "optional_datatype": ["image"]}
+        runner = SimpleNamespace(inputs={
+            "data": {"required_sample": contract},
+            "candidate": {"required_sample": contract},
+            "references": {"optional_sample": contract},
+        })
+        for selection in (sources, list(reversed(sources))):
+            with patch("execution.pipelines._resolve_sources", return_value=selection):
+                inputs, _ = _runner_inputs(
+                    SimpleNamespace(), runner=runner, stage={"inputs": {"references": "catalog"}},
+                    identity=primary.identity, dataset="catalog", stages={}, lane_index=0, stage_rows=[],
+                )
+                self.assertEqual(inputs["references"], expected)
+
+    def test_conflicting_data_for_same_reference(self) -> None:
+        sample = ("catalog", "1", "group/item")
+        references = [
+            ReferenceSample(sample, "item", {"image": "/first.png"}),
+            ReferenceSample(sample, "item", {"image": "/second.png"}),
+        ]
+        with self.assertRaisesRegex(ValueError, "conflicting inputs"):
+            reference_inputs(
+                references, primary_identity=("catalog", "1", "input"),
+                primary_key="input", required=["image"], optional=[],
+            )
+
     def test_runner_stage_uses_runner_timeout_when_stage_omits_it(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "timeouts.yaml"
