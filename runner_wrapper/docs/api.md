@@ -127,7 +127,7 @@ The CLI `--dataset`, `--candidate`, and `--reference` selectors populate these r
 
 ### Runtime And Environment
 
-`runtime.output_dir` is the only per-job runtime path in the request and is the final destination for durable job files. Use `PATH_MODEL_CACHE` for reusable downloaded assets.
+`runtime.output_dir` is the destination the request supplies for durable job files. Use `PATH_MODEL_CACHE` for reusable downloaded assets.
 
 Runner containers receive shared `PATH_DATASETS`, `PATH_MODEL_CACHE`, `PATH_OUTPUT`, and read-only `PATH_PIPELINES` variables. The wrapper also injects `RUNNER_PORT`, `RUNNER_NAME`, `RUNNER_TYPE`, `RUNNER_VERSION`, `RUNNER_CONTRACT_VERSION`, and `RUNNER_STARTUP_TIMEOUT_SECONDS`. The image configures `RUNNER_ADAPTER` and `RUNNER_IDLE_TIMEOUT_SECONDS`; the latter stops an inactive server after status polling ends. Use these values through `server.py`; do not hardcode a second identity or port in the adapter.
 
@@ -189,13 +189,15 @@ Failure shape:
 - `output_metadata` describes the generated outputs as a group and is omitted when empty. `scene_scale` is a nonzero finite number: displacement from the primary viewpoint in dataset space is multiplied by it before rendering in the generated scene; a negative value reverses the displacement direction. `scene_coordinate_system` is a nonempty uppercase axis-direction code whose three letters describe the positive X, Y, and Z axes, such as `RDF` for right, down, forward or `RUB` for right, up, back.
 - The orchestrator resolves and stores the sample/data-type mapping in `output_files`; output targets can reuse it in any input role.
 - Construct `output_files` explicitly; do not infer it by scanning the output directory.
-- Keep semantic output keys such as `image`, `3dgs`, or `mesh`; uniqueness belongs in the filename.
+- Keep semantic output keys such as `image`, `3dgs`, or `mesh`.
 - `artifacts` contains logs and reports, not reusable outputs.
 - Output and artifact paths are relative to `runtime.output_dir`.
 - `metrics` contains evaluator scores and standard measurements.
 - Durable job history belongs to the orchestrator, not the runner.
 
-Construct `output_files` once, write the same mapping near the top of the human-readable metrics JSON, and return it in the result. Keep the output folder flat where practical. Parameter variants may share an output directory, so use a short readable value in each filename, such as `scene-high-a1b2c3d4.ply`, `runner-high-a1b2c3d4.log`, and `metrics-high-a1b2c3d4.json`.
+Construct `output_files` once, write the same mapping near the top of the human-readable metrics JSON, and return it in the result.
+
+Separate jobs can share `runtime.output_dir` even when their inputs differ and their model settings match. Scope every published output, log, report, and directory to the current `job.job_id`. Use `job_file_suffix(job_id)` from `runner_wrapper.files` in each filename or in a shared subdirectory for that job. The suffix is stable across retries of the same job and keeps a later job from replacing files that downstream stages still need.
 
 Recommended metrics JSON order:
 

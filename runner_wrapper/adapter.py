@@ -19,6 +19,7 @@ import traceback
 from pathlib import Path
 from typing import Any
 
+from runner_wrapper.files import job_file_suffix
 from runner_wrapper.job_logging import tee_job_output
 from runner_wrapper.measurements import ResourceMonitor
 
@@ -162,8 +163,8 @@ def run_job(job_request: dict[str, Any]) -> dict[str, Any]:
     runtime = job_request["runtime"]
     workspace_root = Path(runtime["workspace_dir"])
     workspace_root.mkdir(parents=True, exist_ok=True)
-    parameters = job_request.get("job", {}).get("parameters") or {}
-    variant = _parameter_variant(parameters)
+    job = job_request["job"]
+    variant = f"{_parameter_variant(job.get('parameters'))}-{job_file_suffix(job['job_id'])}"
     log_path = workspace_root / f"runner-{variant}.log"
     with tee_job_output(log_path):
         return _run_job_logged(
