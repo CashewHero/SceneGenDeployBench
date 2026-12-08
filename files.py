@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import logging
 import os
 import shutil
@@ -8,6 +9,11 @@ import uuid
 from pathlib import Path
 
 logger = logging.getLogger("runner_wrapper.files")
+
+
+def job_file_suffix(job_id: str) -> str:
+    """Return a filename-safe suffix stable across attempts of one job."""
+    return hashlib.sha256(job_id.encode("utf-8")).hexdigest()[:16]
 
 
 def publish_directory(

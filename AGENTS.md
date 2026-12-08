@@ -77,7 +77,7 @@ Use `tee_job_output` so model stdout and stderr reach both Docker logs and `runn
 
 ## Shared Filesystem Publication
 
-Use `runtime.workspace_dir` for all job-local runtime files. Return files that need to be kept as relative paths in `output_files` or `artifacts`; `server.py` publishes them to `runtime.output_dir`. Never write to `runtime.output_dir` directly. Prepare model-cache entries locally, then publish them with `publish_file` or `publish_directory` from `runner_wrapper.files`.
+Use `runtime.workspace_dir` for all job-local runtime files. Return durable files as relative paths in `output_files` or `artifacts` so `server.py` can publish them to `runtime.output_dir`. Use job-specific paths as described in the [Runner API result rules](docs/api.md#result-rules). Prepare model-cache entries locally, then publish them with `publish_file` or `publish_directory` from `runner_wrapper.files`.
 
 ## Catalog Alignment
 
@@ -144,6 +144,7 @@ Run the build and smoke commands documented in the README, then verify:
 - the job reaches `finished` or returns a useful failure;
 - runner log and metrics JSON files exist;
 - reusable files appear only in `output_files` with correct semantic types;
+- two jobs for the same sample and settings publish separate outputs, logs, and reports into a shared output directory;
 - evaluator metrics are scalar and stable;
 - paths work inside the container without host-only assumptions;
 - the catalog image, port, role, types, and environment match the built image.

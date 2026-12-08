@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import threading
 import time
 import unittest
 from http.client import HTTPConnection
 from pathlib import Path
+from unittest.mock import patch
 
+from runner_wrapper.adapter import run_job
 from runner_wrapper.server import (
     Runner,
     RunnerHandler,
@@ -131,6 +134,41 @@ class RunnerContractTests(unittest.TestCase):
             self.assertEqual((output_dir / "result.txt").read_text(), "published\n")
             self.assertEqual((output_dir / "report.txt").read_text(), "artifact\n")
             self.assertFalse((output_dir / "scratch.tmp").exists())
+
+    def test_adapter_preserves_jobs_that_share_an_output_directory(self) -> None:
+        runner = Runner(settings=settings(), run_job_handler=run_job, state="idle")
+        environment = {
+            "RUNNER_TYPE": "generator",
+            "TEST_RUNNER_MODE": "",
+            "TEST_RUNNER_MIN_SECONDS": "0",
+            "TEST_RUNNER_MAX_SECONDS": "0",
+        }
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(os.environ, environment):
+            root = Path(temp_dir)
+            output_dir = root / "shared-output"
+            outputs = {}
+            for condition in ("clean", "darkened"):
+                source = root / f"{condition}.txt"
+                source.write_text(condition, encoding="utf-8")
+                request = {
+                    "job": {
+                        "job_id": f"job-{condition}",
+                        "batch_id": "batch-1",
+                        "timeout_seconds": 5,
+                        "parameters": {},
+                    },
+                    "inputs": {"data": {"sample": {"text": str(source)}}},
+                    "runtime": {"output_dir": str(output_dir)},
+                }
+                result = runner._run_job_in_child_process(
+                    request, timeout_seconds=5, kill_after_seconds=1
+                )
+                self.assertEqual(result["status"], "completed")
+                outputs[condition] = output_dir / result["output_files"]["sample"]["text"]
+
+            self.assertEqual(len(list(output_dir.iterdir())), 6)
+            for condition, output in outputs.items():
+                self.assertEqual(output.read_text(encoding="utf-8"), condition)
 
     def test_shutdown_terminates_active_job(self) -> None:
         runner = Runner(settings=settings(), run_job_handler=slow_job, state="idle")
